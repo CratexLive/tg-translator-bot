@@ -8,12 +8,20 @@ const DATA_URLS = [
 const BASE_WATCH_URL = "https://footxcrate.pages.dev/45#watch";
 const BOT_DISPLAY_NAME = "CXC STREAM HELPER";
 
+function getEnv(name) {
+  try {
+    return String(process?.env?.[name] || "").trim();
+  } catch {
+    return "";
+  }
+}
+
 function getBotToken() {
-  return String(process.env.BOT_TOKEN || "").trim();
+  return getEnv("BOT_TOKEN");
 }
 
 function getWebhookSecret() {
-  return String(process.env.WEBHOOK_SECRET || "").trim();
+  return getEnv("WEBHOOK_SECRET");
 }
 
 function buildWelcomeMessage() {
@@ -255,7 +263,7 @@ async function sendMessage(chatId, text, replyToMessageId = null) {
 
   const payload = {
     chat_id: chatId,
-    text,
+    text: String(text || "").slice(0, 4096),
     disable_web_page_preview: true
   };
   if (replyToMessageId) {
@@ -278,7 +286,7 @@ async function sendMessage(chatId, text, replyToMessageId = null) {
 function verifySecret(req) {
   const secret = getWebhookSecret();
   if (!secret) return true;
-  const header = req.headers?.["x-telegram-bot-api-secret-token"];
+  const header = req?.headers?.["x-telegram-bot-api-secret-token"];
   return (
     typeof header === "string" &&
     header.length === secret.length &&
@@ -286,47 +294,61 @@ function verifySecret(req) {
   );
 }
 
-export default async function handler(req, res) {
-  if (req.method === "GET") {
-    return res.status(200).json({
-      ok: true,
-      bot: BOT_DISPLAY_NAME,
-      hasToken: Boolean(getBotToken()),
-      hasWebhookSecret: Boolean(getWebhookSecret())
-    });
-  }
-
-  if (req.method !== "POST") {
-    return res.status(405).json({ error: "Method Not Allowed", method: req.method });
-  }
-
-  if (!verifySecret(req)) {
-    return res.status(401).json({ error: "Unauthorized: Invalid x-telegram-bot-api-secret-token" });
-  }
-
-  let update = req.body;
-  if (typeof update === "string") {
-    try {
-      update = JSON.parse(update);
-    } catch (err) {
-      return res.status(400).json({ error: "Invalid JSON body", details: err?.message || String(err) });
+async function readRequestBody(req) {
+  if (req?.body !== undefined && req?.body !== null) {
+    if (typeof req.body === "string") {
+      return req.body.trim() ? JSON.parse(req.body) : {};
     }
+    return req.body;
   }
 
-  if (!update || typeof update !== "object") {
-    return res.status(400).json({ error: "Empty or non-object webhook body" });
+  const chunks = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  return raw ? JSON.parse(raw) : {};
+}
 
-  const msg = update.message || update.edited_message;
-  if (!msg || !msg.chat || typeof msg.text !== "string") {
-    return res.status(200).json({ ok: true, ignored: "No text message in update" });
-  }
-
-  const chatId = msg.chat.id;
-  const messageId = msg.message_id;
-  const rawText = msg.text.trim();
-
+export default async function handler(req, res) {
   try {
+    if (req.method === "GET") {
+      return res.status(200).json({
+        ok: true,
+        bot: BOT_DISPLAY_NAME,
+        hasToken: Boolean(getBotToken()),
+        hasWebhookSecret: Boolean(getWebhookSecret())
+      });
+    }
+
+    if (req.method !== "POST") {
+      return res.status(405).json({ error: "Method Not Allowed", method: req.method });
+    }
+
+    if (!verifySecret(req)) {
+      return res.status(401).json({ error: "Unauthorized: Invalid x-telegram-bot-api-secret-token" });
+    }
+
+    let update;
+    try {
+      update = await readRequestBody(req);
+    } catch (parseErr) {
+      return res.status(400).json({ error: "Invalid JSON body", details: parseErr?.message || String(parseErr) });
+    }
+
+    if (!update || typeof update !== "object") {
+      return res.status(400).json({ error: "Empty or non-object webhook body" });
+    }
+
+    const msg = update.message || update.edited_message;
+    if (!msg || !msg.chat || typeof msg.text !== "string") {
+      return res.status(200).json({ ok: true, ignored: "No text message in update" });
+    }
+
+    const chatId = msg.chat.id;
+    const messageId = msg.message_id;
+    const rawText = msg.text.trim();
+
     if (!getBotToken()) {
       return res.status(500).json({ error: "BOT_TOKEN environment variable is not set" });
     }
@@ -403,7 +425,10 @@ export default async function handler(req, res) {
       .join("\n\n");
 
     try {
-      await sendMessage(chatId, detailedError.slice(0, 3900), messageId);
+      const fallbackChatId = req?.body?.message?.chat?.id || req?.body?.edited_message?.chat?.id;
+      if (fallbackChatId && getBotToken()) {
+        await sendMessage(fallbackChatId, detailedError.slice(0, 3900));
+      }
     } catch {}
 
     return res.status(500).json({
