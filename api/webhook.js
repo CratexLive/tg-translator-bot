@@ -16,6 +16,21 @@ function getWebhookSecret() {
   return String(process.env.WEBHOOK_SECRET || "").trim();
 }
 
+function buildWelcomeMessage() {
+  return [
+    `WELCOME • ${BOT_DISPLAY_NAME}`,
+    "",
+    "Send any match name, team name, or command to get all available stream links.",
+    "",
+    "Commands:",
+    "• /start or /help — Show this welcome & guide",
+    "• /matches — List available matches",
+    "• /live — List live matches",
+    "• /match <name> — Search a match",
+    "• Or type team/match name directly (example: liverpool vs everton)"
+  ].join("\n");
+}
+
 function parseDate(value) {
   if (!value) return new Date(Date.now() + 3600000);
   let s = String(value).trim();
@@ -50,6 +65,15 @@ function getEventStatus(event, now = Date.now()) {
   return "done";
 }
 
+function formatDuration(ms) {
+  const totalMins = Math.max(0, Math.round(ms / 60000));
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours >= 24) return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m`;
+}
+
 function buildStreamId(channelName) {
   return String(channelName || "")
     .toLowerCase()
@@ -60,17 +84,21 @@ function buildWatchUrl(eventId, streamId) {
   return `${BASE_WATCH_URL}?id=${encodeURIComponent(eventId)}&stream_id=${encodeURIComponent(streamId)}`;
 }
 
-async function fetchJson(url) {
+async function fetchJsonWithError(url) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 6000);
   try {
     const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      return { data: null, error: `${url} -> HTTP ${res.status}` };
+    }
     const text = await res.text();
-    if (!text || text.trim().startsWith("<")) return null;
-    return JSON.parse(text);
-  } catch {
-    return null;
+    if (!text || text.trim().startsWith("<")) {
+      return { data: null, error: `${url} -> Non-JSON response` };
+    }
+    return { data: JSON.parse(text), error: null };
+  } catch (err) {
+    return { data: null, error: `${url} -> ${err?.message || String(err)}` };
   } finally {
     clearTimeout(timer);
   }
@@ -146,10 +174,13 @@ function parseEventsFromPayload(data) {
 }
 
 async function loadMergedEvents() {
-  const payloads = await Promise.all(DATA_URLS.map(fetchJson));
+  const results = await Promise.all(DATA_URLS.map(fetchJsonWithError));
   let allEvents = [];
-  for (const payload of payloads) {
-    if (payload) allEvents = allEvents.concat(parseEventsFromPayload(payload));
+  const errors = [];
+
+  for (const r of results) {
+    if (r.error) errors.push(r.error);
+    if (r.data) allEvents = allEvents.concat(parseEventsFromPayload(r.data));
   }
 
   const merged = new Map();
@@ -169,10 +200,12 @@ async function loadMergedEvents() {
 
   const order = { live: 0, soon: 1, done: 2 };
   const now = Date.now();
-  return Array.from(merged.values()).sort((a, b) => {
+  const sorted = Array.from(merged.values()).sort((a, b) => {
     const diff = order[getEventStatus(a, now)] - order[getEventStatus(b, now)];
     return diff || a.st.getTime() - b.st.getTime();
   });
+
+  return { events: sorted, errors };
 }
 
 function formatMatchStreamsMessage(ev) {
@@ -202,19 +235,30 @@ function findMatchingEvents(events, query) {
 
 async function sendMessage(chatId, text, replyToMessageId = null) {
   const token = getBotToken();
-  if (!token) return;
+  if (!token) {
+    throw new Error("BOT_TOKEN environment variable is missing.");
+  }
+
   const payload = {
     chat_id: chatId,
     text,
     disable_web_page_preview: true
   };
-  if (replyToMessageId) payload.reply_to_message_id = replyToMessageId;
+  if (replyToMessageId) {
+    payload.reply_to_message_id = replyToMessageId;
+  }
 
-  await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+  const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload)
   });
+
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.description || `Telegram API HTTP ${res.status}`);
+  }
+  return data;
 }
 
 function verifySecret(req) {
@@ -230,11 +274,17 @@ function verifySecret(req) {
 
 export default async function handler(req, res) {
   if (req.method === "GET") {
-    return res.status(200).send("OK");
+    return res.status(200).json({
+      ok: true,
+      bot: BOT_DISPLAY_NAME,
+      hasToken: Boolean(getBotToken())
+    });
   }
+
   if (req.method !== "POST") {
     return res.status(405).send("Method Not Allowed");
   }
+
   if (!verifySecret(req)) {
     return res.status(401).send("Unauthorized");
   }
@@ -243,15 +293,12 @@ export default async function handler(req, res) {
   if (typeof update === "string") {
     try {
       update = JSON.parse(update);
-    } catch {
-      return res.status(400).send("Bad Request");
+    } catch (err) {
+      return res.status(400).send(`Invalid JSON body: ${err?.message || err}`);
     }
   }
-  if (!update || typeof update !== "object") {
-    return res.status(200).send("OK");
-  }
 
-  const msg = update.message || update.edited_message;
+  const msg = update?.message || update?.edited_message;
   if (!msg || !msg.chat || typeof msg.text !== "string") {
     return res.status(200).send("OK");
   }
@@ -260,42 +307,72 @@ export default async function handler(req, res) {
   const messageId = msg.message_id;
   const rawText = msg.text.trim();
 
-  if (/^\/(?:start|help)(?:@\w+)?$/i.test(rawText)) {
-    await sendMessage(chatId, `${BOT_DISPLAY_NAME}\n\nSend match name or /matches`, messageId);
+  try {
+    if (!getBotToken()) {
+      return res.status(500).send("Error: BOT_TOKEN is not set in environment variables.");
+    }
+
+    if (/^\/(?:start|help)(?:@\w+)?$/i.test(rawText)) {
+      await sendMessage(chatId, buildWelcomeMessage(), messageId);
+      return res.status(200).send("OK");
+    }
+
+    const { events, errors } = await loadMergedEvents();
+
+    if (/^\/(?:matches|live)(?:@\w+)?$/i.test(rawText)) {
+      const onlyLive = /^\/live/i.test(rawText);
+      const now = Date.now();
+      const list = onlyLive ? events.filter((e) => getEventStatus(e, now) === "live") : events;
+
+      if (!list.length) {
+        const errNote = errors.length ? `\n\nFeed errors:\n${errors.join("\n")}` : "";
+        await sendMessage(
+          chatId,
+          `${onlyLive ? "No live matches right now." : "No matches found."}${errNote}`,
+          messageId
+        );
+        return res.status(200).send("OK");
+      }
+
+      const lines = list.slice(0, 25).map((e, i) => {
+        const st = getEventStatus(e, now);
+        const tag = st === "live" ? "LIVE" : st === "soon" ? `in ${formatDuration(e.st.getTime() - now)}` : "DONE";
+        return `${i + 1}. ${e.title} [${tag}] (${e.streams.length} streams)`;
+      });
+
+      await sendMessage(chatId, lines.join("\n"), messageId);
+      return res.status(200).send("OK");
+    }
+
+    const cmdMatch = rawText.match(/^\/(?:match|watch|link)(?:@\w+)?\s+(.+)$/i);
+    const query = cmdMatch
+      ? cmdMatch[1].trim()
+      : rawText.startsWith("/")
+      ? rawText.slice(1).split("@")[0].trim()
+      : rawText;
+
+    if (!query) {
+      return res.status(200).send("OK");
+    }
+
+    const matches = findMatchingEvents(events, query);
+    if (!matches.length) {
+      const errNote = errors.length ? `\n\nFeed errors:\n${errors.join("\n")}` : "";
+      await sendMessage(chatId, `No match found for "${query}".${errNote}`, messageId);
+      return res.status(200).send("OK");
+    }
+
+    for (const ev of matches.slice(0, 3)) {
+      await sendMessage(chatId, formatMatchStreamsMessage(ev), messageId);
+    }
+
     return res.status(200).send("OK");
+  } catch (err) {
+    const errText = `Bot Error:\n${err?.stack || err?.message || String(err)}`;
+    try {
+      await sendMessage(chatId, errText.slice(0, 3900), messageId);
+    } catch {}
+    return res.status(500).send(errText);
   }
-
-  const events = await loadMergedEvents();
-
-  if (/^\/matches(?:@\w+)?$/i.test(rawText)) {
-    const listText = events
-      .slice(0, 25)
-      .map((e, i) => `${i + 1}. ${e.title} (${e.streams.length} streams)`)
-      .join("\n");
-    await sendMessage(chatId, listText || "No matches found.", messageId);
-    return res.status(200).send("OK");
-  }
-
-  const cmdMatch = rawText.match(/^\/(?:match|watch|link)(?:@\w+)?\s+(.+)$/i);
-  const query = cmdMatch
-    ? cmdMatch[1].trim()
-    : rawText.startsWith("/")
-    ? rawText.slice(1).split("@")[0].trim()
-    : rawText;
-
-  if (!query) {
-    return res.status(200).send("OK");
-  }
-
-  const matches = findMatchingEvents(events, query);
-  if (!matches.length) {
-    await sendMessage(chatId, `No match found for "${query}".`, messageId);
-    return res.status(200).send("OK");
-  }
-
-  for (const ev of matches.slice(0, 3)) {
-    await sendMessage(chatId, formatMatchStreamsMessage(ev), messageId);
-  }
-
-  return res.status(200).send("OK");
 }
+
