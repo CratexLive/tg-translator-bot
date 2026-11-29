@@ -31,6 +31,7 @@ function buildWelcomeMessage() {
     "Send any match name, team name, or command to get all available stream links.",
     "",
     "Commands:",
+    "• hi — Replies Hello",
     "• /start or /help — Show this welcome & guide",
     "• /matches — List all available matches",
     "• /live — List currently live matches",
@@ -283,6 +284,12 @@ async function sendMessage(chatId, text, replyToMessageId = null) {
   return data;
 }
 
+async function handleHiReply(chatId, text, replyToMessageId = null) {
+  if (String(text || "").trim().toLowerCase() !== "hi") return false;
+  await sendMessage(chatId, "Hello", replyToMessageId);
+  return true;
+}
+
 function verifySecret(req) {
   const secret = getWebhookSecret();
   if (!secret) return true;
@@ -351,6 +358,10 @@ export default async function handler(req, res) {
 
     if (!getBotToken()) {
       return res.status(500).json({ error: "BOT_TOKEN environment variable is not set" });
+    }
+
+    if (await handleHiReply(chatId, rawText, messageId)) {
+      return res.status(200).json({ ok: true, reply: "Hello" });
     }
 
     if (/^\/(?:start|help)(?:@\w+)?$/i.test(rawText)) {
@@ -438,3 +449,4 @@ export default async function handler(req, res) {
     });
   }
 }
+
