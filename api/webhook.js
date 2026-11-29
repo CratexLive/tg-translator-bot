@@ -6,21 +6,6 @@ const DATA_URLS = [
 ];
 
 const BASE_WATCH_URL = "https://footxcrate.pages.dev/45#watch";
-const BOT_DISPLAY_NAME = "CXC STREAM HELPER";
-
-const REQUIRED_CHANNELS = [
-  {
-    id: String(process.env.CRICXCRATE_CHANNEL_ID || "-1003215553013").trim(),
-    url: String(process.env.CRICXCRATE_CHANNEL_URL || "https://t.me/+vjCGYgxHRMhhNGI1").trim(),
-    label: "CRICXCRATE"
-  },
-  {
-    id: String(process.env.FOOTBALL_CHANNEL_ID || "-1003973221958").trim(),
-    url: String(process.env.FOOTBALL_CHANNEL_URL || "https://t.me/+URLJF2-HXW44ZWU1").trim(),
-    label: "FOOT X CRATE"
-  }
-];
-
 const BOT_TOKEN = String(process.env.BOT_TOKEN || "").trim();
 const WEBHOOK_SECRET = String(process.env.WEBHOOK_SECRET || "").trim();
 
@@ -204,59 +189,30 @@ function findMatchingEvents(events, query) {
   );
 }
 
-async function telegramApi(method, body) {
-  if (!BOT_TOKEN) return null;
-  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body)
-  });
-  return res.json().catch(() => null);
-}
-
-async function isUserJoinedRequiredChannels(userId) {
-  for (const ch of REQUIRED_CHANNELS) {
-    if (!ch.id) continue;
-    const data = await telegramApi("getChatMember", { chat_id: ch.id, user_id: userId });
-    const status = data?.result?.status;
-    if (!status || !["member", "administrator", "creator"].includes(status)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-async function sendJoinPrompt(chatId, replyToMessageId = null) {
-  const buttons = REQUIRED_CHANNELS.filter((c) => c.url).map((c) => [
-    { text: `JOIN ${c.label}`, url: c.url }
-  ]);
-  buttons.push([{ text: "CHECK JOINED", callback_data: "check_joined" }]);
-
-  const payload = {
-    chat_id: chatId,
-    text: `${BOT_DISPLAY_NAME}\n\nJoin required channels first to get match links:`,
-    reply_markup: { inline_keyboard: buttons }
-  };
-  if (replyToMessageId) payload.reply_to_message_id = replyToMessageId;
-  await telegramApi("sendMessage", payload);
-}
-
 async function sendMessage(chatId, text, replyToMessageId = null) {
+  if (!BOT_TOKEN) return;
   const payload = {
     chat_id: chatId,
     text,
     disable_web_page_preview: true
   };
   if (replyToMessageId) payload.reply_to_message_id = replyToMessageId;
-  await telegramApi("sendMessage", payload);
+
+  await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload)
+  });
 }
 
 function verifySecret(req) {
   if (!WEBHOOK_SECRET) return true;
   const header = req.headers["x-telegram-bot-api-secret-token"];
-  return typeof header === "string" &&
+  return (
+    typeof header === "string" &&
     header.length === WEBHOOK_SECRET.length &&
-    crypto.timingSafeEqual(Buffer.from(header), Buffer.from(WEBHOOK_SECRET));
+    crypto.timingSafeEqual(Buffer.from(header), Buffer.from(WEBHOOK_SECRET))
+  );
 }
 
 export default async function handler(req, res) {
@@ -271,46 +227,17 @@ export default async function handler(req, res) {
   }
 
   const update = req.body || {};
-
-  if (update.callback_query) {
-    const cq = update.callback_query;
-    const chatId = cq.message?.chat?.id;
-    const userId = cq.from?.id;
-    if (cq.data === "check_joined" && chatId && userId) {
-      const joined = await isUserJoinedRequiredChannels(userId);
-      await telegramApi("answerCallbackQuery", {
-        callback_query_id: cq.id,
-        text: joined ? "Verified! Send match name or /matches" : "Join all channels first.",
-        show_alert: !joined
-      });
-      if (joined) {
-        await sendMessage(chatId, `${BOT_DISPLAY_NAME}\n\nSend match name or /matches`);
-      }
-    }
-    return res.status(200).send("OK");
-  }
-
   const msg = update.message || update.edited_message;
   if (!msg || !msg.chat || typeof msg.text !== "string") {
     return res.status(200).send("OK");
   }
 
   const chatId = msg.chat.id;
-  const userId = msg.from?.id;
   const messageId = msg.message_id;
   const rawText = msg.text.trim();
 
-  if (userId && !(await isUserJoinedRequiredChannels(userId))) {
-    await sendJoinPrompt(chatId, messageId);
-    return res.status(200).send("OK");
-  }
-
-  if (/^\/(?:start|help)(?:@\w+)?$/i.test(rawText)) {
-    await sendMessage(
-      chatId,
-      `${BOT_DISPLAY_NAME}\n\n/matches - List matches\n/match <name> - Search match\nOr send match name directly.`,
-      messageId
-    );
+  if (/^\/start(?:@\w+)?$/i.test(rawText)) {
+    await sendMessage(chatId, "Send match name or /matches", messageId);
     return res.status(200).send("OK");
   }
 
@@ -326,7 +253,11 @@ export default async function handler(req, res) {
   }
 
   const cmdMatch = rawText.match(/^\/(?:match|watch|link)(?:@\w+)?\s+(.+)$/i);
-  const query = cmdMatch ? cmdMatch[1].trim() : rawText.startsWith("/") ? "" : rawText;
+  const query = cmdMatch
+    ? cmdMatch[1].trim()
+    : rawText.startsWith("/")
+    ? rawText.slice(1).split("@")[0].trim()
+    : rawText;
 
   if (!query) {
     return res.status(200).send("OK");
@@ -344,4 +275,3 @@ export default async function handler(req, res) {
 
   return res.status(200).send("OK");
 }
-
