@@ -24,8 +24,8 @@ function buildWelcomeMessage() {
     "",
     "Commands:",
     "• /start or /help — Show this welcome & guide",
-    "• /matches — List available matches",
-    "• /live — List live matches",
+    "• /matches — List all available matches",
+    "• /live — List currently live matches",
     "• /match <name> — Search a match",
     "• Or type team/match name directly (example: liverpool vs everton)"
   ].join("\n");
@@ -86,7 +86,7 @@ function buildWatchUrl(eventId, streamId) {
 
 async function fetchJsonWithError(url) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
+  const timer = setTimeout(() => controller.abort(), 7000);
   try {
     const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) {
@@ -94,11 +94,15 @@ async function fetchJsonWithError(url) {
     }
     const text = await res.text();
     if (!text || text.trim().startsWith("<")) {
-      return { data: null, error: `${url} -> Non-JSON response` };
+      return { data: null, error: `${url} -> Invalid/HTML response` };
     }
-    return { data: JSON.parse(text), error: null };
+    try {
+      return { data: JSON.parse(text), error: null };
+    } catch (parseErr) {
+      return { data: null, error: `${url} -> JSON parse error: ${parseErr?.message || parseErr}` };
+    }
   } catch (err) {
-    return { data: null, error: `${url} -> ${err?.message || String(err)}` };
+    return { data: null, error: `${url} -> Fetch error: ${err?.message || String(err)}` };
   } finally {
     clearTimeout(timer);
   }
@@ -165,8 +169,18 @@ function parseEventsFromPayload(data) {
         en,
         streams
       });
-    } catch {
-      continue;
+    } catch (itemErr) {
+      events.push({
+        id: `parse_err_${events.length}`,
+        title: `Parse Error: ${itemErr?.message || itemErr}`,
+        sport: "Error",
+        comp: "",
+        a: "",
+        b: "",
+        st: new Date(),
+        en: new Date(),
+        streams: []
+      });
     }
   }
 
@@ -236,7 +250,7 @@ function findMatchingEvents(events, query) {
 async function sendMessage(chatId, text, replyToMessageId = null) {
   const token = getBotToken();
   if (!token) {
-    throw new Error("BOT_TOKEN environment variable is missing.");
+    throw new Error("BOT_TOKEN missing in environment variables.");
   }
 
   const payload = {
@@ -256,7 +270,7 @@ async function sendMessage(chatId, text, replyToMessageId = null) {
 
   const data = await res.json().catch(() => null);
   if (!res.ok || !data?.ok) {
-    throw new Error(data?.description || `Telegram API HTTP ${res.status}`);
+    throw new Error(`Telegram sendMessage failed: ${data?.description || `HTTP ${res.status}`}`);
   }
   return data;
 }
@@ -277,16 +291,17 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       bot: BOT_DISPLAY_NAME,
-      hasToken: Boolean(getBotToken())
+      hasToken: Boolean(getBotToken()),
+      hasWebhookSecret: Boolean(getWebhookSecret())
     });
   }
 
   if (req.method !== "POST") {
-    return res.status(405).send("Method Not Allowed");
+    return res.status(405).json({ error: "Method Not Allowed", method: req.method });
   }
 
   if (!verifySecret(req)) {
-    return res.status(401).send("Unauthorized");
+    return res.status(401).json({ error: "Unauthorized: Invalid x-telegram-bot-api-secret-token" });
   }
 
   let update = req.body;
@@ -294,13 +309,17 @@ export default async function handler(req, res) {
     try {
       update = JSON.parse(update);
     } catch (err) {
-      return res.status(400).send(`Invalid JSON body: ${err?.message || err}`);
+      return res.status(400).json({ error: "Invalid JSON body", details: err?.message || String(err) });
     }
   }
 
-  const msg = update?.message || update?.edited_message;
+  if (!update || typeof update !== "object") {
+    return res.status(400).json({ error: "Empty or non-object webhook body" });
+  }
+
+  const msg = update.message || update.edited_message;
   if (!msg || !msg.chat || typeof msg.text !== "string") {
-    return res.status(200).send("OK");
+    return res.status(200).json({ ok: true, ignored: "No text message in update" });
   }
 
   const chatId = msg.chat.id;
@@ -309,12 +328,12 @@ export default async function handler(req, res) {
 
   try {
     if (!getBotToken()) {
-      return res.status(500).send("Error: BOT_TOKEN is not set in environment variables.");
+      return res.status(500).json({ error: "BOT_TOKEN environment variable is not set" });
     }
 
     if (/^\/(?:start|help)(?:@\w+)?$/i.test(rawText)) {
       await sendMessage(chatId, buildWelcomeMessage(), messageId);
-      return res.status(200).send("OK");
+      return res.status(200).json({ ok: true });
     }
 
     const { events, errors } = await loadMergedEvents();
@@ -325,23 +344,25 @@ export default async function handler(req, res) {
       const list = onlyLive ? events.filter((e) => getEventStatus(e, now) === "live") : events;
 
       if (!list.length) {
-        const errNote = errors.length ? `\n\nFeed errors:\n${errors.join("\n")}` : "";
+        const errBlock = errors.length ? `\n\nErrors:\n${errors.join("\n")}` : "";
         await sendMessage(
           chatId,
-          `${onlyLive ? "No live matches right now." : "No matches found."}${errNote}`,
+          `${onlyLive ? "No live matches right now." : "No matches found."}${errBlock}`,
           messageId
         );
-        return res.status(200).send("OK");
+        return res.status(200).json({ ok: true, count: 0, errors });
       }
 
       const lines = list.slice(0, 25).map((e, i) => {
         const st = getEventStatus(e, now);
-        const tag = st === "live" ? "LIVE" : st === "soon" ? `in ${formatDuration(e.st.getTime() - now)}` : "DONE";
+        const tag =
+          st === "live" ? "LIVE" : st === "soon" ? `in ${formatDuration(e.st.getTime() - now)}` : "DONE";
         return `${i + 1}. ${e.title} [${tag}] (${e.streams.length} streams)`;
       });
 
-      await sendMessage(chatId, lines.join("\n"), messageId);
-      return res.status(200).send("OK");
+      const errBlock = errors.length ? `\n\nFeed Warnings:\n${errors.join("\n")}` : "";
+      await sendMessage(chatId, `${lines.join("\n")}${errBlock}`, messageId);
+      return res.status(200).json({ ok: true, count: list.length, errors });
     }
 
     const cmdMatch = rawText.match(/^\/(?:match|watch|link)(?:@\w+)?\s+(.+)$/i);
@@ -352,27 +373,43 @@ export default async function handler(req, res) {
       : rawText;
 
     if (!query) {
-      return res.status(200).send("OK");
+      await sendMessage(
+        chatId,
+        `Error: Empty query.\n\nUse /match <name> or send a team/match name.`,
+        messageId
+      );
+      return res.status(200).json({ ok: true });
     }
 
     const matches = findMatchingEvents(events, query);
     if (!matches.length) {
-      const errNote = errors.length ? `\n\nFeed errors:\n${errors.join("\n")}` : "";
-      await sendMessage(chatId, `No match found for "${query}".${errNote}`, messageId);
-      return res.status(200).send("OK");
+      const errBlock = errors.length ? `\n\nFeed Errors:\n${errors.join("\n")}` : "";
+      await sendMessage(chatId, `Error: No match found for "${query}".${errBlock}`, messageId);
+      return res.status(200).json({ ok: true, matches: 0, errors });
     }
 
     for (const ev of matches.slice(0, 3)) {
       await sendMessage(chatId, formatMatchStreamsMessage(ev), messageId);
     }
 
-    return res.status(200).send("OK");
+    return res.status(200).json({ ok: true, matches: matches.length });
   } catch (err) {
-    const errText = `Bot Error:\n${err?.stack || err?.message || String(err)}`;
+    const detailedError = [
+      "BOT ERROR",
+      `Message: ${err?.message || String(err)}`,
+      err?.stack ? `Stack: ${String(err.stack).slice(0, 2500)}` : ""
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
     try {
-      await sendMessage(chatId, errText.slice(0, 3900), messageId);
+      await sendMessage(chatId, detailedError.slice(0, 3900), messageId);
     } catch {}
-    return res.status(500).send(errText);
+
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || String(err),
+      stack: err?.stack || null
+    });
   }
 }
-
