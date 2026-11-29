@@ -8,8 +8,13 @@ const DATA_URLS = [
 const BASE_WATCH_URL = "https://footxcrate.pages.dev/45#watch";
 const BOT_DISPLAY_NAME = "CXC STREAM HELPER";
 
-const BOT_TOKEN = String(process.env.BOT_TOKEN || "").trim();
-const WEBHOOK_SECRET = String(process.env.WEBHOOK_SECRET || "").trim();
+function getBotToken() {
+  return String(process.env.BOT_TOKEN || "").trim();
+}
+
+function getWebhookSecret() {
+  return String(process.env.WEBHOOK_SECRET || "").trim();
+}
 
 function parseDate(value) {
   if (!value) return new Date(Date.now() + 3600000);
@@ -56,14 +61,18 @@ function buildWatchUrl(eventId, streamId) {
 }
 
 async function fetchJson(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
   try {
-    const res = await fetch(url, { cache: "no-store" });
+    const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) return null;
     const text = await res.text();
     if (!text || text.trim().startsWith("<")) return null;
     return JSON.parse(text);
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -192,7 +201,8 @@ function findMatchingEvents(events, query) {
 }
 
 async function sendMessage(chatId, text, replyToMessageId = null) {
-  if (!BOT_TOKEN) return;
+  const token = getBotToken();
+  if (!token) return;
   const payload = {
     chat_id: chatId,
     text,
@@ -200,7 +210,7 @@ async function sendMessage(chatId, text, replyToMessageId = null) {
   };
   if (replyToMessageId) payload.reply_to_message_id = replyToMessageId;
 
-  await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+  await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload)
@@ -208,12 +218,13 @@ async function sendMessage(chatId, text, replyToMessageId = null) {
 }
 
 function verifySecret(req) {
-  if (!WEBHOOK_SECRET) return true;
-  const header = req.headers["x-telegram-bot-api-secret-token"];
+  const secret = getWebhookSecret();
+  if (!secret) return true;
+  const header = req.headers?.["x-telegram-bot-api-secret-token"];
   return (
     typeof header === "string" &&
-    header.length === WEBHOOK_SECRET.length &&
-    crypto.timingSafeEqual(Buffer.from(header), Buffer.from(WEBHOOK_SECRET))
+    header.length === secret.length &&
+    crypto.timingSafeEqual(Buffer.from(header), Buffer.from(secret))
   );
 }
 
@@ -228,7 +239,18 @@ export default async function handler(req, res) {
     return res.status(401).send("Unauthorized");
   }
 
-  const update = req.body || {};
+  let update = req.body;
+  if (typeof update === "string") {
+    try {
+      update = JSON.parse(update);
+    } catch {
+      return res.status(400).send("Bad Request");
+    }
+  }
+  if (!update || typeof update !== "object") {
+    return res.status(200).send("OK");
+  }
+
   const msg = update.message || update.edited_message;
   if (!msg || !msg.chat || typeof msg.text !== "string") {
     return res.status(200).send("OK");
@@ -238,7 +260,7 @@ export default async function handler(req, res) {
   const messageId = msg.message_id;
   const rawText = msg.text.trim();
 
-  if (/^\/start(?:@\w+)?$/i.test(rawText)) {
+  if (/^\/(?:start|help)(?:@\w+)?$/i.test(rawText)) {
     await sendMessage(chatId, `${BOT_DISPLAY_NAME}\n\nSend match name or /matches`, messageId);
     return res.status(200).send("OK");
   }
