@@ -1,8 +1,9 @@
 {
+  "version": 2,
   "rewrites": [
     {
-      "source": "/api/webhook",
-      "destination": "/api/webhook.js"
+      "source": "/webhook",
+      "destination": "/api/webhook"
     }
   ]
 }
